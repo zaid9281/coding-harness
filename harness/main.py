@@ -22,6 +22,8 @@ Only the Python standard library is used, so there is nothing to install.
 import json
 import os
 import platform
+import signal
+import subprocess
 import sys
 import time
 import urllib.error
@@ -52,29 +54,164 @@ TOOLS = [
                 "required": ["path"],
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a text file in the project with the given content.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file, relative to the project folder",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete content to write to the file",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a shell command inside the project folder and return its exit code and output.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute",
+                    }
+                },
+                "required": ["command"],
+            },
+        },
+    },
 ]
 
 
-def read_file(path):
-    """Read a UTF-8 text file and return its contents, or an Error string on failure."""
+def truncate(text, limit=MAX_TOOL_OUTPUT_CHARS):
+    """Cut text to at most limit characters with a truncation note."""
+    if len(text) <= limit:
+        return text
+    extra = len(text) - limit
+    return text[:limit] + f"\n[output truncated: {extra} more characters]"
+
+
+def resolve_workspace_path(path):
+    """Resolve path inside the current working directory, or raise ValueError if outside."""
+    workspace_root = os.path.realpath(os.getcwd())
+    target_path = os.path.realpath(os.path.abspath(path))
+    if os.path.commonpath([workspace_root, target_path]) != workspace_root:
+        raise ValueError(f"path is outside the workspace: {path}")
+    return target_path
+
+
+def ask_permission(question, auto_yes=False):
+    """Ask the user for y/yes approval on stdin unless --yes was passed."""
+    if auto_yes:
+        return True
     try:
-        with open(path, encoding="utf-8") as f:
+        answer = input(f"{question} [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def read_file(path, auto_yes=False):
+    """Read a UTF-8 text file inside the workspace and return its contents."""
+    try:
+        target_path = resolve_workspace_path(path)
+        with open(target_path, encoding="utf-8") as f:
             content = f.read()
+    except (OSError, ValueError) as e:
+        return f"Error: {e}"
+    return truncate(content)
+
+
+def write_file(path, content, auto_yes=False):
+    """Write content to a file inside the workspace after user approval."""
+    try:
+        target_path = resolve_workspace_path(path)
+    except ValueError as e:
+        return f"Error: {e}"
+
+    if not ask_permission(f"Allow write_file to {path} ({len(content)} characters)?", auto_yes):
+        return "Denied: the user did not allow this write."
+
+    try:
+        parent = os.path.dirname(target_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(target_path, "w", encoding="utf-8") as f:
+            f.write(content)
     except OSError as e:
         return f"Error: {e}"
 
-    if len(content) > MAX_TOOL_OUTPUT_CHARS:
-        return content[:MAX_TOOL_OUTPUT_CHARS] + "\n... (truncated)"
-    return content
+    return f"Wrote {len(content)} characters to {path}"
+
+
+def run_command(command, auto_yes=False):
+    """Run a shell command in the workspace after user approval, with timeout and output limits."""
+    if not ask_permission(f"Allow run_command: {command} ?", auto_yes):
+        return "Denied: the user did not allow this command."
+
+    try:
+        timeout = float(os.environ.get("LLM_COMMAND_TIMEOUT", "30"))
+    except ValueError:
+        timeout = 30.0
+
+    proc = None
+    try:
+        popen_kwargs = {
+            "shell": True,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "cwd": os.getcwd(),
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(command, **popen_kwargs)
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                )
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            proc.kill()
+            proc.wait()
+        seconds = int(timeout) if timeout.is_integer() else timeout
+        return f"Error: command timed out after {seconds} seconds"
+    except OSError as e:
+        return f"Error: {e}"
+
+    output = f"exit code: {proc.returncode}\n{stdout}{stderr}"
+    return truncate(output)
 
 
 TOOL_FUNCTIONS = {
     "read_file": read_file,
+    "write_file": write_file,
+    "run_command": run_command,
 }
 
 
-def execute_tool(name, arguments_json):
+def execute_tool(name, arguments_json, auto_yes=False):
     """Parse tool arguments from JSON, run the named tool, and return a string result."""
     print(f"  -> {name}({arguments_json})", file=sys.stderr)
 
@@ -90,7 +227,7 @@ def execute_tool(name, arguments_json):
         return "Error: tool arguments must be a JSON object"
 
     try:
-        return str(TOOL_FUNCTIONS[name](**args))
+        return str(TOOL_FUNCTIONS[name](**args, auto_yes=auto_yes))
     except Exception as e:
         return f"Error: {e}"
 
@@ -114,25 +251,37 @@ def load_dotenv(path):
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-def parse_prompt(argv):
-    """Return the prompt passed after -p, or None if -p is omitted (chat mode)."""
+def parse_args(argv):
+    """Parse --yes and -p <prompt> in any order from argv."""
     args = argv[1:]
-    if "-p" not in args:
-        return None
-    index = args.index("-p")
-    if index + 1 >= len(args):
-        raise ValueError("Missing prompt value after -p.")
-    return args[index + 1]
+    auto_yes = False
+    prompt = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--yes":
+            auto_yes = True
+            i += 1
+        elif args[i] == "-p":
+            if i + 1 >= len(args):
+                raise ValueError("Missing prompt value after -p.")
+            prompt = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    return prompt, auto_yes
 
 
 def build_system_prompt():
-    """Build the initial system prompt with working directory and OS context."""
+    """Build the initial system prompt with working directory, OS, and tool guidance."""
     cwd = os.getcwd()
     os_name = platform.system()
     return (
         "You are a coding assistant running in the user's terminal.\n"
         f"The current working directory is {cwd}. The operating system is {os_name}.\n"
-        "You can use tools to read files. Use them instead of guessing.\n"
+        "You have tools: read_file, write_file, and run_command. Use them instead of guessing.\n"
+        "- To change a file, write its complete new content with write_file.\n"
+        "- After you write code, run it or its tests with run_command to check that it works.\n"
+        f"- Commands run in {cwd} on {os_name}. Use commands that work there.\n"
         "Keep your answers short."
     )
 
@@ -200,7 +349,7 @@ def print_usage(data):
         )
 
 
-def agent_loop(base_url, api_key, model, messages):
+def agent_loop(base_url, api_key, model, messages, auto_yes=False):
     """Run the LLM -> tool execution loop until the model replies with text or MAX_STEPS is reached."""
     for _ in range(MAX_STEPS):
         data = call_llm(base_url, api_key, model, messages, tools=TOOLS)
@@ -222,7 +371,7 @@ def agent_loop(base_url, api_key, model, messages):
 
         for call in tool_calls:
             func = call["function"]
-            result = execute_tool(func["name"], func["arguments"])
+            result = execute_tool(func["name"], func["arguments"], auto_yes=auto_yes)
             messages.append({
                 "role": "tool",
                 "tool_call_id": call["id"],
@@ -232,7 +381,7 @@ def agent_loop(base_url, api_key, model, messages):
     return "Stopped: reached the step limit."
 
 
-def handle_input(line, base_url, api_key, model, messages):
+def handle_input(line, base_url, api_key, model, messages, auto_yes=False):
     """Handle a slash command or send a user prompt through the agent loop."""
     if line.startswith("/"):
         if line == "/exit":
@@ -248,7 +397,7 @@ def handle_input(line, base_url, api_key, model, messages):
         return None
 
     messages.append({"role": "user", "content": line})
-    reply = agent_loop(base_url, api_key, model, messages)
+    reply = agent_loop(base_url, api_key, model, messages, auto_yes=auto_yes)
     print(reply)
     return None
 
@@ -267,7 +416,7 @@ def main():
         return 1
 
     try:
-        prompt = parse_prompt(sys.argv)
+        prompt, auto_yes = parse_args(sys.argv)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
@@ -279,7 +428,7 @@ def main():
 
     if prompt is not None:
         try:
-            handle_input(prompt, base_url, api_key, model, messages)
+            handle_input(prompt, base_url, api_key, model, messages, auto_yes=auto_yes)
         except LLMError as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
@@ -299,7 +448,7 @@ def main():
             continue
 
         try:
-            action = handle_input(line, base_url, api_key, model, messages)
+            action = handle_input(line, base_url, api_key, model, messages, auto_yes=auto_yes)
         except LLMError as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
