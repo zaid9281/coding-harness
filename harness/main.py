@@ -25,6 +25,7 @@ import platform
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -36,6 +37,7 @@ class LLMError(Exception):
 
 MAX_STEPS = 20
 MAX_TOOL_OUTPUT_CHARS = 10000
+DEFAULT_CONTEXT_LIMIT = 100000
 
 TOOLS = [
     {
@@ -93,7 +95,43 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "use_skill",
+            "description": "Load the full instructions for a named skill.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Name of the skill to load",
+                    }
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_subagent",
+            "description": "Delegate a self-contained subtask (such as searching many files) to a subagent with a fresh history and get back a concise summary.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "Complete description of the task for the subagent to perform",
+                    }
+                },
+                "required": ["task"],
+            },
+        },
+    },
 ]
+
+SUBAGENT_TOOLS = [t for t in TOOLS if t["function"]["name"] != "run_subagent"]
 
 
 def truncate(text, limit=MAX_TOOL_OUTPUT_CHARS):
@@ -124,7 +162,7 @@ def ask_permission(question, auto_yes=False):
     return answer.strip().lower() in ("y", "yes")
 
 
-def read_file(path, auto_yes=False):
+def read_file(path):
     """Read a UTF-8 text file inside the workspace and return its contents."""
     try:
         target_path = resolve_workspace_path(path)
@@ -169,34 +207,39 @@ def run_command(command, auto_yes=False):
 
     proc = None
     try:
-        popen_kwargs = {
-            "shell": True,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-            "cwd": os.getcwd(),
-        }
-        if os.name != "nt":
-            popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(command, **popen_kwargs)
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if proc is not None:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True,
-                )
-            else:
-                os.killpg(proc.pid, signal.SIGKILL)
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-            proc.kill()
-            proc.wait()
-        seconds = int(timeout) if timeout.is_integer() else timeout
-        return f"Error: command timed out after {seconds} seconds"
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f, \
+             tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_f:
+            popen_kwargs = {
+                "shell": True,
+                "stdin": subprocess.DEVNULL,
+                "stdout": out_f,
+                "stderr": err_f,
+                "cwd": os.getcwd(),
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+
+            proc = subprocess.Popen(command, **popen_kwargs)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if os.name != "nt":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                proc.kill()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                seconds = int(timeout) if timeout.is_integer() else timeout
+                return f"Error: command timed out after {seconds} seconds"
+
+            out_f.seek(0)
+            err_f.seek(0)
+            stdout = out_f.read()
+            stderr = err_f.read()
     except OSError as e:
         return f"Error: {e}"
 
@@ -204,14 +247,110 @@ def run_command(command, auto_yes=False):
     return truncate(output)
 
 
+def split_frontmatter(text):
+    """Split optional --- frontmatter header from Markdown instructions."""
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---"):
+        return {}, normalized
+    parts = normalized.split("---", 2)
+    if len(parts) < 3:
+        return {}, normalized
+    header_text = parts[1]
+    instructions = parts[2].lstrip("\n")
+    header = {}
+    for line in header_text.splitlines():
+        line = line.strip()
+        if not line or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        header[key.strip()] = value.strip()
+    return header, instructions
+
+
+def load_skills(skills_dir="skills"):
+    """Discover and load valid skills/*/SKILL.md files in the working directory."""
+    skills = {}
+    if not os.path.isdir(skills_dir):
+        return skills
+
+    try:
+        entries = sorted(os.listdir(skills_dir))
+    except OSError:
+        return skills
+
+    for entry in entries:
+        folder_fs = os.path.join(skills_dir, entry)
+        skill_file = os.path.join(folder_fs, "SKILL.md")
+        if not os.path.isdir(folder_fs) or not os.path.isfile(skill_file):
+            continue
+        try:
+            with open(skill_file, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+
+        header, instructions = split_frontmatter(text)
+        name = header.get("name") or entry
+        description = header.get("description", "")
+        skills[name] = {
+            "name": name,
+            "description": description,
+            "instructions": instructions,
+            "folder": f"skills/{entry}",
+        }
+    return skills
+
+
+def render_skill(skill, arguments=""):
+    """Format a skill's folder path and instructions with $ARGUMENTS substituted."""
+    text = skill["instructions"]
+    if "$ARGUMENTS" in text:
+        text = text.replace("$ARGUMENTS", arguments)
+    elif arguments:
+        text = text + f"\n\nARGUMENTS: {arguments}"
+    return f"Skill folder: {skill['folder']}\n\n{text}"
+
+
+def use_skill(name, skills=None):
+    """Return the rendered instructions for a skill, or an error listing available skills."""
+    skills = skills or {}
+    if name not in skills:
+        available = ", ".join(sorted(skills.keys())) or "none"
+        return f"Error: unknown skill {name}. Available skills: {available}"
+    return render_skill(skills[name], "")
+
+
+def run_subagent(task, base_url, api_key, model, auto_yes=False, skills=None):
+    """Run an isolated subagent loop with a fresh history and no run_subagent tool."""
+    sub_system = (
+        build_system_prompt(skills=skills, include_subagent_hint=False)
+        + "\nYou are a subagent. Do the task, then reply with a short summary of the result."
+    )
+    sub_messages = [
+        {"role": "system", "content": sub_system},
+        {"role": "user", "content": task},
+    ]
+    return agent_loop(
+        base_url,
+        api_key,
+        model,
+        sub_messages,
+        tools=SUBAGENT_TOOLS,
+        auto_yes=auto_yes,
+        skills=skills,
+    )
+
+
 TOOL_FUNCTIONS = {
     "read_file": read_file,
     "write_file": write_file,
     "run_command": run_command,
+    "use_skill": use_skill,
+    "run_subagent": run_subagent,
 }
 
 
-def execute_tool(name, arguments_json, auto_yes=False):
+def execute_tool(name, arguments_json, auto_yes=False, skills=None, llm_config=None):
     """Parse tool arguments from JSON, run the named tool, and return a string result."""
     print(f"  -> {name}({arguments_json})", file=sys.stderr)
 
@@ -227,7 +366,23 @@ def execute_tool(name, arguments_json, auto_yes=False):
         return "Error: tool arguments must be a JSON object"
 
     try:
-        return str(TOOL_FUNCTIONS[name](**args, auto_yes=auto_yes))
+        if name in ("write_file", "run_command"):
+            return str(TOOL_FUNCTIONS[name](**args, auto_yes=auto_yes))
+        if name == "use_skill":
+            return str(TOOL_FUNCTIONS[name](**args, skills=skills))
+        if name == "run_subagent":
+            cfg = llm_config or {}
+            return str(
+                TOOL_FUNCTIONS[name](
+                    **args,
+                    base_url=cfg["base_url"],
+                    api_key=cfg["api_key"],
+                    model=cfg["model"],
+                    auto_yes=auto_yes,
+                    skills=skills,
+                )
+            )
+        return str(TOOL_FUNCTIONS[name](**args))
     except Exception as e:
         return f"Error: {e}"
 
@@ -271,19 +426,50 @@ def parse_args(argv):
     return prompt, auto_yes
 
 
-def build_system_prompt():
-    """Build the initial system prompt with working directory, OS, and tool guidance."""
+def load_agents_md(path="AGENTS.md"):
+    """Read AGENTS.md from the working directory if present, returning empty string otherwise."""
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def build_system_prompt(skills=None, include_subagent_hint=True):
+    """Build the initial system prompt with working directory, OS, tools, skills, and AGENTS.md."""
     cwd = os.getcwd()
     os_name = platform.system()
-    return (
+    tools_desc = "read_file, write_file, run_command, use_skill, and run_subagent" if include_subagent_hint else "read_file, write_file, run_command, and use_skill"
+    prompt = (
         "You are a coding assistant running in the user's terminal.\n"
         f"The current working directory is {cwd}. The operating system is {os_name}.\n"
-        "You have tools: read_file, write_file, and run_command. Use them instead of guessing.\n"
+        f"You have tools: {tools_desc}. Use them instead of guessing.\n"
         "- To change a file, write its complete new content with write_file.\n"
         "- After you write code, run it or its tests with run_command to check that it works.\n"
         f"- Commands run in {cwd} on {os_name}. Use commands that work there.\n"
-        "Keep your answers short."
     )
+    if include_subagent_hint:
+        prompt += (
+            "- Use run_subagent for large searches or self-contained subtasks so the main conversation stays small.\n"
+        )
+    prompt += "Keep your answers short."
+
+    if skills:
+        skill_lines = "\n".join(
+            f"- {s['name']}: {s['description']}" for s in skills.values()
+        )
+        prompt += (
+            "\n\nAvailable skills (call use_skill with the skill name to load full instructions):\n"
+            f"{skill_lines}"
+        )
+
+    agents_text = load_agents_md()
+    if agents_text:
+        prompt += f"\n\nProject instructions (from AGENTS.md):\n{agents_text}"
+
+    return prompt
 
 
 def call_llm(base_url, api_key, model, messages, tools=None):
@@ -349,10 +535,61 @@ def print_usage(data):
         )
 
 
-def agent_loop(base_url, api_key, model, messages, auto_yes=False):
+def estimate_tokens(messages):
+    """Rough token estimate based on JSON character length divided by 4."""
+    return len(json.dumps(messages)) // 4
+
+
+def get_context_limit():
+    """Return LLM_CONTEXT_LIMIT from the environment, or DEFAULT_CONTEXT_LIMIT."""
+    try:
+        limit = int(os.environ.get("LLM_CONTEXT_LIMIT", str(DEFAULT_CONTEXT_LIMIT)))
+        return limit if limit > 0 else DEFAULT_CONTEXT_LIMIT
+    except ValueError:
+        return DEFAULT_CONTEXT_LIMIT
+
+
+def compact_history(base_url, api_key, model, messages):
+    """Summarize older messages when history exceeds LLM_CONTEXT_LIMIT."""
+    if len(messages) < 3:
+        return
+    if estimate_tokens(messages) <= get_context_limit():
+        return
+
+    older = messages[1:-1]
+    if not older:
+        return
+
+    summary_prompt = (
+        "Summarise this conversation. Keep the important facts, decisions and file names.\n\n"
+        + json.dumps(older)
+    )
+    data = call_llm(
+        base_url,
+        api_key,
+        model,
+        [{"role": "user", "content": summary_prompt}],
+        tools=None,
+    )
+    print_usage(data)
+    summary = data["choices"][0]["message"].get("content") or ""
+
+    newest = messages[-1]
+    messages[:] = [
+        messages[0],
+        {"role": "user", "content": f"Summary of the earlier conversation:\n{summary}"},
+        {"role": "assistant", "content": "Understood."},
+        newest,
+    ]
+
+
+def agent_loop(base_url, api_key, model, messages, tools=None, auto_yes=False, skills=None):
     """Run the LLM -> tool execution loop until the model replies with text or MAX_STEPS is reached."""
+    active_tools = TOOLS if tools is None else tools
+    llm_config = {"base_url": base_url, "api_key": api_key, "model": model}
+
     for _ in range(MAX_STEPS):
-        data = call_llm(base_url, api_key, model, messages, tools=TOOLS)
+        data = call_llm(base_url, api_key, model, messages, tools=active_tools)
         print_usage(data)
         message = data["choices"][0]["message"]
 
@@ -371,7 +608,13 @@ def agent_loop(base_url, api_key, model, messages, auto_yes=False):
 
         for call in tool_calls:
             func = call["function"]
-            result = execute_tool(func["name"], func["arguments"], auto_yes=auto_yes)
+            result = execute_tool(
+                func["name"],
+                func["arguments"],
+                auto_yes=auto_yes,
+                skills=skills,
+                llm_config=llm_config,
+            )
             messages.append({
                 "role": "tool",
                 "tool_call_id": call["id"],
@@ -381,23 +624,34 @@ def agent_loop(base_url, api_key, model, messages, auto_yes=False):
     return "Stopped: reached the step limit."
 
 
-def handle_input(line, base_url, api_key, model, messages, auto_yes=False):
-    """Handle a slash command or send a user prompt through the agent loop."""
+def handle_input(line, base_url, api_key, model, messages, auto_yes=False, skills=None):
+    """Handle a slash command, skill invocation, or user prompt through the agent loop."""
+    skills = skills or {}
     if line.startswith("/"):
-        if line == "/exit":
+        cmd, _, rest = line.partition(" ")
+        if cmd == "/exit":
             return "QUIT"
-        if line == "/clear":
+        if cmd == "/clear":
             del messages[1:]
             print("Conversation cleared.")
             return None
-        if line == "/help":
+        if cmd == "/help":
             print("Commands: /help, /clear, /exit")
+            if skills:
+                print("Skills:")
+                for skill in skills.values():
+                    print(f"  /{skill['name']:<14} - {skill['description']}")
             return None
-        print(f"Unknown command: {line}")
-        return None
+        skill_name = cmd[1:]
+        if skill_name in skills:
+            line = render_skill(skills[skill_name], rest.strip())
+        else:
+            print(f"Unknown command: {cmd}")
+            return None
 
     messages.append({"role": "user", "content": line})
-    reply = agent_loop(base_url, api_key, model, messages, auto_yes=auto_yes)
+    compact_history(base_url, api_key, model, messages)
+    reply = agent_loop(base_url, api_key, model, messages, tools=TOOLS, auto_yes=auto_yes, skills=skills)
     print(reply)
     return None
 
@@ -421,14 +675,16 @@ def main():
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
+    skills = load_skills()
+
     # Conversation history lives in this list, starting with the system prompt.
     messages = [
-        {"role": "system", "content": build_system_prompt()},
+        {"role": "system", "content": build_system_prompt(skills)},
     ]
 
     if prompt is not None:
         try:
-            handle_input(prompt, base_url, api_key, model, messages, auto_yes=auto_yes)
+            handle_input(prompt, base_url, api_key, model, messages, auto_yes=auto_yes, skills=skills)
         except LLMError as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
@@ -448,7 +704,7 @@ def main():
             continue
 
         try:
-            action = handle_input(line, base_url, api_key, model, messages, auto_yes=auto_yes)
+            action = handle_input(line, base_url, api_key, model, messages, auto_yes=auto_yes, skills=skills)
         except LLMError as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
