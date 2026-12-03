@@ -21,6 +21,7 @@ Only the Python standard library is used, so there is nothing to install.
 
 import json
 import os
+import platform
 import sys
 import time
 import urllib.error
@@ -31,6 +32,7 @@ class LLMError(Exception):
     """Raised when an LLM API call fails due to HTTP, network, or response errors."""
 
 
+MAX_STEPS = 20
 MAX_TOOL_OUTPUT_CHARS = 10000
 
 TOOLS = [
@@ -89,8 +91,8 @@ def execute_tool(name, arguments_json):
 
     try:
         return str(TOOL_FUNCTIONS[name](**args))
-    except TypeError as e:
-        return f"Error: invalid arguments for {name}: {e}"
+    except Exception as e:
+        return f"Error: {e}"
 
 
 def load_dotenv(path):
@@ -113,14 +115,26 @@ def load_dotenv(path):
 
 
 def parse_prompt(argv):
-    """Return the prompt passed after -p, or a default prompt if -p is omitted."""
+    """Return the prompt passed after -p, or None if -p is omitted (chat mode)."""
     args = argv[1:]
     if "-p" not in args:
-        return "Say hello in one short sentence."
+        return None
     index = args.index("-p")
     if index + 1 >= len(args):
         raise ValueError("Missing prompt value after -p.")
     return args[index + 1]
+
+
+def build_system_prompt():
+    """Build the initial system prompt with working directory and OS context."""
+    cwd = os.getcwd()
+    os_name = platform.system()
+    return (
+        "You are a coding assistant running in the user's terminal.\n"
+        f"The current working directory is {cwd}. The operating system is {os_name}.\n"
+        "You can use tools to read files. Use them instead of guessing.\n"
+        "Keep your answers short."
+    )
 
 
 def call_llm(base_url, api_key, model, messages, tools=None):
@@ -186,6 +200,59 @@ def print_usage(data):
         )
 
 
+def agent_loop(base_url, api_key, model, messages):
+    """Run the LLM -> tool execution loop until the model replies with text or MAX_STEPS is reached."""
+    for _ in range(MAX_STEPS):
+        data = call_llm(base_url, api_key, model, messages, tools=TOOLS)
+        print_usage(data)
+        message = data["choices"][0]["message"]
+
+        assistant_msg = {
+            "role": message["role"],
+            "content": message.get("content"),
+        }
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            assistant_msg["tool_calls"] = tool_calls
+
+        messages.append(assistant_msg)
+
+        if not tool_calls:
+            return message.get("content") or ""
+
+        for call in tool_calls:
+            func = call["function"]
+            result = execute_tool(func["name"], func["arguments"])
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": result,
+            })
+
+    return "Stopped: reached the step limit."
+
+
+def handle_input(line, base_url, api_key, model, messages):
+    """Handle a slash command or send a user prompt through the agent loop."""
+    if line.startswith("/"):
+        if line == "/exit":
+            return "QUIT"
+        if line == "/clear":
+            del messages[1:]
+            print("Conversation cleared.")
+            return None
+        if line == "/help":
+            print("Commands: /help, /clear, /exit")
+            return None
+        print(f"Unknown command: {line}")
+        return None
+
+    messages.append({"role": "user", "content": line})
+    reply = agent_loop(base_url, api_key, model, messages)
+    print(reply)
+    return None
+
+
 def main():
     # Look for .env in the current folder, then in the folder above this file
     # (the repo root), so it is found even when you run the harness elsewhere.
@@ -205,43 +272,44 @@ def main():
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
-    # A conversation is just a list of messages. Each has a role and some content.
+    # Conversation history lives in this list, starting with the system prompt.
     messages = [
-        {"role": "user", "content": prompt},
+        {"role": "system", "content": build_system_prompt()},
     ]
 
-    try:
-        data = call_llm(base_url, api_key, model, messages, tools=TOOLS)
-        print_usage(data)
-        message = data["choices"][0]["message"]
+    if prompt is not None:
+        try:
+            handle_input(prompt, base_url, api_key, model, messages)
+        except LLMError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+        except (KeyError, IndexError, TypeError) as e:
+            print(f"Error: unexpected response format: {e}", file=sys.stderr)
+            return 1
+        return 0
 
-        if message.get("tool_calls"):
-            # Keep only role, content, and tool_calls exactly as received.
-            messages.append({
-                "role": message["role"],
-                "content": message.get("content"),
-                "tool_calls": message["tool_calls"],
-            })
-            for call in message["tool_calls"]:
-                func = call["function"]
-                result = execute_tool(func["name"], func["arguments"])
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call["id"],
-                    "content": result,
-                })
+    while True:
+        try:
+            line = input("> ")
+        except EOFError:
+            break
 
-            data = call_llm(base_url, api_key, model, messages, tools=TOOLS)
-            print_usage(data)
-            message = data["choices"][0]["message"]
-    except LLMError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
-    except (KeyError, IndexError, TypeError) as e:
-        print(f"Error: unexpected response format: {e}", file=sys.stderr)
-        return 1
+        line = line.strip()
+        if not line:
+            continue
 
-    print(message.get("content") or "")
+        try:
+            action = handle_input(line, base_url, api_key, model, messages)
+        except LLMError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+        except (KeyError, IndexError, TypeError) as e:
+            print(f"Error: unexpected response format: {e}", file=sys.stderr)
+            return 1
+
+        if action == "QUIT":
+            break
+
     return 0
 
 
